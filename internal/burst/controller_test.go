@@ -280,7 +280,7 @@ func TestStateSurvivesRestart(t *testing.T) {
 // --- pull endpoint ---
 
 func pull(h *harness, v IdentityVerifier, method, auth string) *httptest.ResponseRecorder {
-	h.c.verify = v
+	h.c.verifiers = map[string]IdentityVerifier{"gce": v}
 	req := httptest.NewRequest(method, "/v1/runner-config", nil)
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
