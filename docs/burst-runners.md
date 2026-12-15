@@ -4,8 +4,9 @@ Burst runners let jobs overflow from your normal runners (Docker or Kubernetes) 
 short-lived cloud VMs in **your own** cloud account. Each VM is an ephemeral GitHub
 Actions runner: it takes exactly one job and is then deleted.
 
-Burst is off unless `BURST_PROVIDER` is set. Supported providers: `gce` (Google Compute
-Engine), and `aws` (EC2, see [AWS](#aws)).
+Burst is off unless `BURST_PROVIDER` (or a pool's `BURST_POOL_<X>_PROVIDER`) is set.
+Supported providers: `gce` (Google Compute Engine), and `aws` (EC2, see [AWS](#aws)). One
+scaler can run pools on both at once, see [Multiple providers](#multiple-providers).
 
 ## How it works
 
@@ -40,9 +41,10 @@ VM boots ──► installs runner if missing ──► POST /v1/runner-config
   with nothing to take for `BURST_IDLE_TIMEOUT`, when it never registers within
   `BURST_BOOT_TIMEOUT`, when it is preempted, or when it is older than
   `BURST_MAX_VM_AGE`. If GitHub cannot be read for a VM, it is never deleted on a guess.
-- **Caps.** `BURST_MAX_VMS_TOTAL` across pools, `BURST_POOL_<X>_MAX_VMS` per pool, and a
-  daily VM-hour budget `BURST_MAX_VM_HOURS_PER_DAY` (UTC day, saved across restarts).
-  After a quota or zone-capacity error, creates pause in every pool for 2 minutes.
+- **Caps.** `BURST_MAX_VMS_TOTAL` across pools, `BURST_POOL_<X>_MAX_VMS` per pool,
+  optionally `BURST_GCE_MAX_VMS` / `BURST_AWS_MAX_VMS` per provider, and a daily VM-hour
+  budget `BURST_MAX_VM_HOURS_PER_DAY` (UTC day, saved across restarts). After a quota or
+  zone-capacity error, creates pause for 2 minutes in every pool of that provider.
 
 ### Security model
 
@@ -69,8 +71,8 @@ VM boots ──► installs runner if missing ──► POST /v1/runner-config
 - **Run exactly one replica** of the scaler with burst on. Two replicas would each create
   VMs for the same jobs. Disable any HorizontalPodAutoscaler.
 - **Persistent state.** `BURST_STATE_DIR` (default `/var/lib/gha-webhook-scaler/burst`)
-  holds `issued.json` (the one-config-per-VM record) and `budget.json`. Mount a volume
-  there. Losing it does not leak anything, but VMs created before the loss can no longer
+  holds `issued.json` (the one-config-per-VM record, with each pool's provider) and
+  `budget.json`. Mount a volume there. Losing it does not leak anything, but VMs created before the loss can no longer
   get a config and are reaped at `BURST_BOOT_TIMEOUT`.
 - **GitHub token.** Besides what the scaler already needs, the owner's token must be able
   to manage self-hosted runners:
@@ -166,7 +168,9 @@ gcloud compute instances get-serial-port-output gha-burst-x64-0a1b2c3d --zone us
 ```
 
 The scaler logs one structured line per decision (`decision`, `create`, `delete`,
-`runner_config`, `create_backoff`, ...), and `/metrics` has a `burst` section.
+`runner_config`, `create_backoff`, `failover`, ...), each with the `provider`, and
+`/metrics` has a `burst` section (with `vms_by_pool`, `vms_by_provider`,
+`pool_providers` and `create_backoff_until_by_provider`).
 
 ## AWS
 
@@ -194,7 +198,7 @@ any provider.
   one Availability Zone (`InsufficientInstanceCapacity`, `SpotMaxPriceTooLow`, ...) moves
   on to the next subnet. Account-wide limits (`VcpuLimitExceeded`,
   `MaxSpotInstanceCountExceeded`, `InstanceLimitExceeded`) and capacity errors in every
-  subnet pause creates in every pool for 2 minutes.
+  subnet pause creates in every AWS pool for 2 minutes.
 
 ### How a VM proves who it is
 
@@ -393,11 +397,125 @@ A `runner_config` line with `identity_rejected` has an `identity_rejected_reason
 before it naming the failed check (for example `caller role` when
 `BURST_AWS_INSTANCE_ROLE` doesn't match the profile's role).
 
+## Multiple providers
+
+One scaler can run pools on GCE and AWS side by side, so that capacity in one cloud is
+supplemented by the other. All pools belong to **one** controller: it reads the queue
+once and gives each waiting job at most one VM across both clouds. Never run a second
+scaler (one per cloud) against the same owners instead; the two would race for the same
+jobs.
+
+- `BURST_POOL_<X>_PROVIDER` (`gce` or `aws`) puts a pool in a cloud. `BURST_PROVIDER` is
+  the default for pools that don't set one, so existing single-provider configs work
+  unchanged. A pool's machine-type, image and arch defaults and its VM-name prefix follow
+  its own provider.
+- Each provider's settings (`BURST_GCE_*`, `BURST_AWS_*`) are required only when some
+  pool uses it. Set them both up as in the sections above.
+- Pool names are shared across providers (`BURST_POOLS` is one list), so VM names stay
+  unique. If you give the providers different `*_VM_PREFIX` values, no pool's prefix may
+  start another's; the scaler refuses to start otherwise.
+
+### Which pool takes a job
+
+With pools on more than one provider, or when any pool sets `BURST_POOL_<X>_PRIORITY`,
+pools are filled **in priority order** (lower number first; pools without a priority are
+`0`; equal priorities keep the `BURST_POOLS` order):
+
+1. VMs that have started but not yet taken a job cover the waiting jobs they can run.
+2. Each job left over goes to the first matching pool that is open: its provider is not
+   in capacity backoff, and the pool cap, the provider cap, `BURST_MAX_VMS_TOTAL` and the
+   daily budget all allow one more VM.
+3. A pool that is not open is skipped for the next matching pool. That is the
+   **failover**: a GCE `QUOTA_EXCEEDED` pauses GCE pools for 2 minutes and the same tick
+   creates the VM in a matching AWS pool instead. A create that fails for another reason
+   also moves the job on, and that pool takes no more creates in that tick.
+
+The scaler logs `failover` with the pool it left and why (`create_backoff`,
+`cap_concurrent`, `cap_provider`, `create_failed`, ...). An explicit priority was chosen
+over "the `BURST_POOLS` order" so that existing configs keep their meaning: without
+priorities and with one provider, every matching pool decides on its own as before
+(a job without an arch label can then start one VM per pool), and the first pool rotates
+each tick when the total cap binds.
+
+### Caps, budget and backoff
+
+| Limit | Scope |
+|---|---|
+| `BURST_MAX_VMS_TOTAL` | all pools on all providers |
+| `BURST_GCE_MAX_VMS`, `BURST_AWS_MAX_VMS` | one provider's pools (unset or `0` = no extra cap); set it to what that cloud's quota allows |
+| `BURST_POOL_<X>_MAX_VMS` | one pool |
+| `BURST_MAX_VM_HOURS_PER_DAY` | one budget across providers (VM-hours are counted, not cost) |
+| capacity backoff | per provider: 2 minutes after a quota or capacity error in that cloud |
+
+If one provider's API cannot list VMs, its pools sit that tick out (no creates or
+deletes there) and its VMs still count toward the caps as last seen. The other
+provider's pools carry on. `/metrics` shows the provider as `list_failed_providers`.
+
+### Identity
+
+Each VM proves who it is with its own cloud's token (a GCE identity token, or an AWS
+signed `GetCallerIdentity` request). The scaler picks the verifier from the token's
+shape, verifies it, and then requires the VM's pool to run on that same provider. A VM in
+one cloud can therefore never claim a pool or a VM name of the other: the request gets
+`403` with `provider_mismatch` in the `runner_config` log line.
+
+### Example
+
+```sh
+BURST_PROVIDER=gce                                     # default for pools without _PROVIDER
+BURST_PUBLIC_URL=https://scaler.example.com
+BURST_POOLS=x64,arm,awsx64,awsarm
+
+# GCE first
+BURST_GCE_PROJECT=my-ci-project
+BURST_GCE_ZONE=us-central1-a
+BURST_GCE_VM_SERVICE_ACCOUNT=burst-runner-vm@my-ci-project.iam.gserviceaccount.com
+BURST_GCE_MAX_VMS=3                                    # the GCE vCPU quota
+BURST_POOL_X64_MACHINE_TYPE=e2-standard-4
+BURST_POOL_ARM_MACHINE_TYPE=t2a-standard-4
+
+# AWS when GCE is full or out of capacity
+BURST_AWS_REGION=us-east-1
+BURST_AWS_SUBNET_IDS=subnet-0123456789abcdef0,subnet-0fedcba9876543210
+BURST_AWS_SECURITY_GROUP_IDS=sg-0123456789abcdef0
+BURST_AWS_INSTANCE_PROFILE=gha-burst-runner
+BURST_AWS_MAX_VMS=4                                    # the spot vCPU quota
+BURST_POOL_AWSX64_PROVIDER=aws
+BURST_POOL_AWSX64_MACHINE_TYPE=m7i.xlarge
+BURST_POOL_AWSX64_PRIORITY=10
+BURST_POOL_AWSARM_PROVIDER=aws
+BURST_POOL_AWSARM_MACHINE_TYPE=c7g.xlarge
+BURST_POOL_AWSARM_PRIORITY=10
+
+BURST_MAX_VMS_TOTAL=6
+```
+
+A `runs-on: [self-hosted, x64]` job starts an `x64` VM on GCE. When GCE has 3 VMs, or is
+backing off after a quota error, it starts an `awsx64` VM instead. Both clouds' VMs call
+the same `BURST_PUBLIC_URL`.
+
+### Moving a pool to another provider
+
+Pending records are kept per pool, with the pool's provider. On start, a pool whose
+provider changed drops its old pending VMs (logged as `registry_provider_changed`). VMs
+left in the old cloud are no longer managed (each is logged once as
+`vm_foreign_provider`): one running a job powers off when the job ends, one that has not
+fetched its config yet is refused and powers off, and on GCE a powered-off VM is not
+deleted for you. Drain a pool (stop sending it jobs and wait until its VMs are gone)
+before you move it, or add a pool with a new name instead.
+
+A state directory from a single-provider version is read as is: its pools are taken to
+be on `BURST_PROVIDER`. Older versions ignore the added
+`provider` fields, so a rollback reads the file too.
+
 ## Configuration reference
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BURST_PROVIDER` | (off) | `gce` or `aws` |
+| `BURST_PROVIDER` | (off) | `gce` or `aws`: the provider of pools that don't set `BURST_POOL_<X>_PROVIDER` |
+| `BURST_POOL_<X>_PROVIDER` | `BURST_PROVIDER` | `gce` or `aws` for this pool (see [Multiple providers](#multiple-providers)) |
+| `BURST_POOL_<X>_PRIORITY` | `0` | Lower is tried first among pools that fit a job. Setting it, or using two providers, turns on priority order. |
+| `BURST_GCE_MAX_VMS`, `BURST_AWS_MAX_VMS` | no cap | Cap across one provider's pools |
 | `BURST_PUBLIC_URL` | (required) | https URL the VMs call. A bare host gets `/v1/runner-config` appended. Also the identity-token audience. |
 | `BURST_AFTER` | `60s` | How long a job waits before burst takes it (skipped for saturated owners) |
 | `BURST_POLL_INTERVAL` | `30s` | Reconcile interval (webhooks wake it sooner, at most once per 3 s) |
@@ -405,8 +523,8 @@ before it naming the failed check (for example `caller role` when
 | `BURST_IDLE_TIMEOUT` | `10m` | Delete a registered, idle VM with nothing to take |
 | `BURST_BOOT_TIMEOUT` | `15m` | Delete a VM that never registered |
 | `BURST_MAX_VM_AGE` | `90m` | Delete any VM older than this. Keep it above your longest job. |
-| `BURST_MAX_VMS_TOTAL` | `3` | Cap across pools |
-| `BURST_MAX_VM_HOURS_PER_DAY` | `8` | Daily VM-hour budget, `0` = unlimited |
+| `BURST_MAX_VMS_TOTAL` | `3` | Cap across pools and providers |
+| `BURST_MAX_VM_HOURS_PER_DAY` | `8` | Daily VM-hour budget across providers, `0` = unlimited |
 | `BURST_STATE_DIR` | `/var/lib/gha-webhook-scaler/burst` | Persistent state |
 | `BURST_DRY_RUN` | `false` | Decide and log only; create, delete and mint nothing |
 | `BURST_RUNNER_VERSION` | `latest` | Runner installed on stock images |
@@ -440,13 +558,14 @@ before it naming the failed check (for example `caller role` when
 - **Overlap with the primary runtime.** The primary runtime may start a runner for a job
   burst already covered, or the reverse. GitHub gives the job to whichever registers
   first; the other runner idles and is reaped (at most `BURST_IDLE_TIMEOUT` of VM time).
-  A job with no architecture label fits every pool and can start one VM per pool, with the
-  same outcome.
+  Without priorities and with one provider, a job with no architecture label fits every
+  pool and can start one VM per pool, with the same outcome. In priority order (two
+  providers, or priorities set) it starts one VM.
 - **Org runner groups are not read.** Burst assumes the configured group allows the repo.
 - **Bounded queue reads.** Per repo and tick, the 10 most recent runs in each of
   `queued`, `pending` and `in_progress` are read. Jobs in older runs are not counted.
-- **In-memory only:** the capacity backoff, and creates whose result was not confirmed
-  within 30 s. A restart forgets both. Unconfirmed VMs are still settled by the listing
+- **In-memory only:** the per-provider capacity backoff, and creates whose result was not
+  confirmed within 30 s. A restart forgets both. Unconfirmed VMs are still settled by the listing
   and `BURST_BOOT_TIMEOUT`.
 - **Shutdown** stops the loop but leaves burst VMs running their jobs. The next start
   reaps them by the usual rules.
