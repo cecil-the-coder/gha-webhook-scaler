@@ -4,14 +4,15 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // Burst runners: ephemeral cloud VMs that take queued jobs the primary
-// runtime (Docker/Kubernetes) has not picked up. Off unless BURST_PROVIDER is set.
-// See docs/burst-runners.md.
+// runtime (Docker/Kubernetes) has not picked up. Off unless BURST_PROVIDER (or
+// a pool's BURST_POOL_<X>_PROVIDER) is set. See docs/burst-runners.md.
 
 const (
 	BurstProviderNone = ""
@@ -34,6 +35,9 @@ const (
 
 // BurstConfig holds the provider-neutral burst settings plus the provider ones.
 type BurstConfig struct {
+	// Provider is BURST_PROVIDER: the provider of every pool that does not set
+	// its own BURST_POOL_<X>_PROVIDER. Pools may use different providers; one
+	// controller then runs them all (see Providers and Ordered).
 	Provider string
 
 	// After is how long a job must wait before burst counts it. A job of an
@@ -47,8 +51,8 @@ type BurstConfig struct {
 	BootTimeout time.Duration // delete a VM that never registered
 	MaxVMAge    time.Duration // delete any VM older than this
 
-	MaxVMsTotal      int
-	MaxVMHoursPerDay float64 // 0 = unlimited
+	MaxVMsTotal      int     // cap across all pools and providers
+	MaxVMHoursPerDay float64 // 0 = unlimited; one budget across providers
 
 	StateDir string
 	DryRun   bool
@@ -67,7 +71,15 @@ type BurstConfig struct {
 
 // BurstPool is one group of identical VMs.
 type BurstPool struct {
-	Name        string
+	Name string
+	// Provider is the cloud this pool's VMs run in: BURST_POOL_<X>_PROVIDER,
+	// else BURST_PROVIDER. Use BurstConfig.ProviderOf to read it, which also
+	// covers pools built without it.
+	Provider string
+	// Priority orders pools that can take the same job (lower first; ties keep
+	// the BURST_POOLS order). Only used when the config is Ordered.
+	Priority    int
+	HasPriority bool     // BURST_POOL_<X>_PRIORITY was set
 	MachineType string   // GCE machine type or EC2 instance type
 	Image       string   // GCE image; on AWS an AMI ID or an SSM parameter path
 	Arch        string   // "x64" or "arm64"
@@ -91,6 +103,9 @@ type BurstPool struct {
 	// images get the runner installed here.
 	RunnerDir  string
 	RunnerUser string
+
+	providerRaw string // BURST_POOL_<X>_PROVIDER as given, for Validate
+	priorityRaw string // unparseable BURST_POOL_<X>_PRIORITY, reported by Validate
 }
 
 // GCEConfig holds the Compute Engine settings. Credentials come from
@@ -105,6 +120,7 @@ type GCEConfig struct {
 	Spot             bool
 	ExternalIP       bool // give VMs an ephemeral public IP (needed for egress without Cloud NAT)
 	VMPrefix         string
+	MaxVMs           int // BURST_GCE_MAX_VMS: cap across this provider's pools; 0 = none
 }
 
 // AWSConfig holds the EC2 settings. Credentials come from the SDK's default
@@ -122,12 +138,90 @@ type AWSConfig struct {
 	Spot              bool
 	AssociatePublicIP *bool // nil = the subnet's default
 	VMPrefix          string
+	MaxVMs            int // BURST_AWS_MAX_VMS: cap across this provider's pools; 0 = none
 
 	publicIPRaw string // unparseable BURST_AWS_ASSOCIATE_PUBLIC_IP, reported by Validate
 }
 
-// Enabled reports whether burst runners are on.
-func (b BurstConfig) Enabled() bool { return b.Provider != BurstProviderNone }
+// Enabled reports whether burst runners are on: BURST_PROVIDER is set, or a
+// pool names its own provider.
+func (b BurstConfig) Enabled() bool {
+	if b.Provider != BurstProviderNone {
+		return true
+	}
+	for _, p := range b.Pools {
+		if p.Provider != BurstProviderNone || p.providerRaw != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ProviderOf returns the provider of pool p: its own, else BURST_PROVIDER.
+func (b BurstConfig) ProviderOf(p BurstPool) string {
+	if p.Provider != "" {
+		return p.Provider
+	}
+	return b.Provider
+}
+
+// PoolProvider returns the provider of the pool named name, or "".
+func (b BurstConfig) PoolProvider(name string) string {
+	for _, p := range b.Pools {
+		if p.Name == name {
+			return b.ProviderOf(p)
+		}
+	}
+	return ""
+}
+
+// Providers returns the distinct providers the pools use, sorted.
+func (b BurstConfig) Providers() []string {
+	var out []string
+	for _, p := range b.Pools {
+		if pr := b.ProviderOf(p); pr != "" && !slices.Contains(out, pr) {
+			out = append(out, pr)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ProviderMaxVMs returns BURST_<PROVIDER>_MAX_VMS, or 0 for no per-provider cap.
+func (b BurstConfig) ProviderMaxVMs(provider string) int {
+	switch provider {
+	case BurstProviderGCE:
+		return b.GCE.MaxVMs
+	case BurstProviderAWS:
+		return b.AWS.MaxVMs
+	}
+	return 0
+}
+
+// Ordered reports whether pools are filled in priority order with each
+// waiting job counted for one pool only (see PoolsByPriority). It is on when
+// the pools span more than one provider or any pool sets a priority. Otherwise
+// every matching pool decides on its own, rotating which goes first, exactly
+// as single-provider versions did.
+func (b BurstConfig) Ordered() bool {
+	if len(b.Providers()) > 1 {
+		return true
+	}
+	for _, p := range b.Pools {
+		if p.HasPriority {
+			return true
+		}
+	}
+	return false
+}
+
+// PoolsByPriority returns the pools by Priority (lower first), keeping the
+// BURST_POOLS order between equal priorities.
+func (b BurstConfig) PoolsByPriority() []BurstPool {
+	out := slices.Clone(b.Pools)
+	slices.SortStableFunc(out, func(x, y BurstPool) int { return x.Priority - y.Priority })
+	return out
+}
 
 // RunnerLabels returns the labels a pool's JIT runner registers with. A JIT
 // config's labels replace GitHub's defaults, so self-hosted, Linux and the
@@ -184,9 +278,9 @@ func archForMachineType(provider, mt string) string {
 	return "x64"
 }
 
-// vmPrefix is the provider's VM-name prefix setting.
-func (b BurstConfig) vmPrefix() string {
-	if b.Provider == BurstProviderAWS {
+// vmPrefix is a provider's VM-name prefix setting.
+func (b BurstConfig) vmPrefix(provider string) string {
+	if provider == BurstProviderAWS {
 		return b.AWS.VMPrefix
 	}
 	return b.GCE.VMPrefix
@@ -201,6 +295,7 @@ func loadAWSConfig() AWSConfig {
 		InstanceRole:     strings.TrimSpace(getEnv("BURST_AWS_INSTANCE_ROLE", "")),
 		Spot:             getEnvBool("BURST_AWS_SPOT", true),
 		VMPrefix:         getEnv("BURST_AWS_VM_PREFIX", "gha-burst"),
+		MaxVMs:           getEnvInt("BURST_AWS_MAX_VMS", 0),
 	}
 	if a.InstanceRole == "" && a.InstanceProfile != "" {
 		a.InstanceRole = a.InstanceProfile[strings.LastIndex(a.InstanceProfile, "/")+1:]
@@ -240,12 +335,9 @@ func loadBurstConfig() BurstConfig {
 			Spot:             getEnvBool("BURST_GCE_SPOT", true),
 			ExternalIP:       getEnvBool("BURST_GCE_EXTERNAL_IP", true),
 			VMPrefix:         getEnv("BURST_GCE_VM_PREFIX", "gha-burst"),
+			MaxVMs:           getEnvInt("BURST_GCE_MAX_VMS", 0),
 		},
 		AWS: loadAWSConfig(),
-	}
-	defMachine, defX64, defARM := defaultMachineTypeGCE, defaultImageX64, defaultImageARM64
-	if b.Provider == BurstProviderAWS {
-		defMachine, defX64, defARM = defaultMachineTypeAWS, defaultAWSImageX64, defaultAWSImageARM64
 	}
 	if b.PublicURL != "" {
 		if u, err := url.Parse(b.PublicURL); err == nil && (u.Path == "" || u.Path == "/") {
@@ -256,22 +348,40 @@ func loadBurstConfig() BurstConfig {
 	for _, name := range getEnvList("BURST_POOLS", []string{"x64"}) {
 		name = strings.ToLower(name)
 		env := "BURST_POOL_" + strings.ToUpper(name) + "_"
+		raw := strings.TrimSpace(getEnv(env+"PROVIDER", ""))
+		provider := b.Provider
+		if raw != "" {
+			provider = strings.ToLower(raw)
+		}
+		defMachine, defX64, defARM := defaultMachineTypeGCE, defaultImageX64, defaultImageARM64
+		if provider == BurstProviderAWS {
+			defMachine, defX64, defARM = defaultMachineTypeAWS, defaultAWSImageX64, defaultAWSImageARM64
+		}
 		p := BurstPool{
 			Name:        name,
+			Provider:    provider,
+			providerRaw: raw,
 			MachineType: getEnv(env+"MACHINE_TYPE", defMachine),
 			Image:       getEnv(env+"IMAGE", ""),
 			Arch:        strings.ToLower(getEnv(env+"ARCH", "")),
 			Labels:      getEnvList(env+"LABELS", nil),
 			MaxVMs:      getEnvInt(env+"MAX_VMS", 0),
 			DiskGB:      getEnvInt(env+"DISK_GB", 50),
-			Prefix:      fmt.Sprintf("%s-%s-", b.vmPrefix(), name),
+			Prefix:      fmt.Sprintf("%s-%s-", b.vmPrefix(provider), name),
 			RunnerEnv:   splitEnvPairs(getEnv(env+"RUNNER_ENV", "")),
 			Packages:    getEnvList(env+"PACKAGES", nil),
 			RunnerDir:   getEnv(env+"RUNNER_DIR", "/opt/actions-runner"),
 			RunnerUser:  getEnv(env+"RUNNER_USER", "runner"),
 		}
+		if v := strings.TrimSpace(getEnv(env+"PRIORITY", "")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				p.Priority, p.HasPriority = n, true
+			} else {
+				p.priorityRaw = v
+			}
+		}
 		if p.Arch == "" {
-			p.Arch = archForMachineType(b.Provider, p.MachineType)
+			p.Arch = archForMachineType(provider, p.MachineType)
 		}
 		if p.Image == "" {
 			p.Image = defX64
@@ -292,20 +402,31 @@ func (b BurstConfig) Validate() error {
 	if !b.Enabled() {
 		return nil
 	}
-	switch b.Provider {
-	case BurstProviderGCE:
-		if b.GCE.Project == "" || b.GCE.Zone == "" {
-			return fmt.Errorf("BURST_GCE_PROJECT and BURST_GCE_ZONE are required")
+	if b.Provider != BurstProviderNone && !knownProvider(b.Provider) {
+		return fmt.Errorf("BURST_PROVIDER %q is not supported (use %q or %q)", b.Provider, BurstProviderGCE, BurstProviderAWS)
+	}
+	for _, p := range b.Pools {
+		pr := b.ProviderOf(p)
+		switch {
+		case pr == BurstProviderNone:
+			return fmt.Errorf("burst pool %s has no provider: set BURST_PROVIDER (the default for all pools) or BURST_POOL_%s_PROVIDER", p.Name, strings.ToUpper(p.Name))
+		case !knownProvider(pr):
+			return fmt.Errorf("BURST_POOL_%s_PROVIDER %q is not supported (use %q or %q)", strings.ToUpper(p.Name), pr, BurstProviderGCE, BurstProviderAWS)
 		}
-		if !vmPrefixRE.MatchString(b.GCE.VMPrefix) {
-			return fmt.Errorf("BURST_GCE_VM_PREFIX %q must be lowercase letters, digits and dashes", b.GCE.VMPrefix)
+	}
+	// Provider settings are required only for providers some pool uses.
+	providers := b.Providers()
+	for _, pr := range providers {
+		err := b.validateProvider(pr)
+		if err != nil && len(providers) > 1 {
+			err = fmt.Errorf("%w (needed by burst pools on %s: %s)", err, pr, strings.Join(b.poolNamesOn(pr), ", "))
 		}
-	case BurstProviderAWS:
-		if err := b.AWS.validate(); err != nil {
+		if err != nil {
 			return err
 		}
-	default:
-		return fmt.Errorf("BURST_PROVIDER %q is not supported (use %q or %q)", b.Provider, BurstProviderGCE, BurstProviderAWS)
+	}
+	if b.GCE.MaxVMs < 0 || b.AWS.MaxVMs < 0 {
+		return fmt.Errorf("BURST_GCE_MAX_VMS and BURST_AWS_MAX_VMS must not be negative (0 = no per-provider cap)")
 	}
 	u, err := url.Parse(b.PublicURL)
 	if b.PublicURL == "" || err != nil || u.Scheme != "https" || u.Host == "" {
@@ -344,7 +465,10 @@ func (b BurstConfig) Validate() error {
 		if p.MachineType == "" || p.Image == "" {
 			return fmt.Errorf("burst pool %s needs a machine type and an image", p.Name)
 		}
-		if b.Provider == BurstProviderAWS {
+		if p.priorityRaw != "" {
+			return fmt.Errorf("BURST_POOL_%s_PRIORITY %q must be an integer (lower is tried first)", strings.ToUpper(p.Name), p.priorityRaw)
+		}
+		if b.ProviderOf(p) == BurstProviderAWS {
 			if !ec2TypeRE.MatchString(p.MachineType) {
 				return fmt.Errorf("burst pool %s: %q is not an EC2 instance type (e.g. m7i.xlarge)", p.Name, p.MachineType)
 			}
@@ -376,7 +500,46 @@ func (b BurstConfig) Validate() error {
 			}
 		}
 	}
+	// A VM is sorted into its pool by name prefix, so no pool's prefix may
+	// start another's. With one VM prefix that cannot happen (pool names have
+	// no dashes); different per-provider prefixes can make it happen.
+	for _, p := range b.Pools {
+		for _, q := range b.Pools {
+			if p.Name != q.Name && strings.HasPrefix(q.Prefix, p.Prefix) {
+				return fmt.Errorf("burst pools %s and %s have overlapping VM name prefixes (%q, %q): change BURST_GCE_VM_PREFIX or BURST_AWS_VM_PREFIX",
+					p.Name, q.Name, p.Prefix, q.Prefix)
+			}
+		}
+	}
 	return nil
+}
+
+func knownProvider(p string) bool { return p == BurstProviderGCE || p == BurstProviderAWS }
+
+// validateProvider checks one provider's own settings.
+func (b BurstConfig) validateProvider(provider string) error {
+	switch provider {
+	case BurstProviderGCE:
+		if b.GCE.Project == "" || b.GCE.Zone == "" {
+			return fmt.Errorf("BURST_GCE_PROJECT and BURST_GCE_ZONE are required")
+		}
+		if !vmPrefixRE.MatchString(b.GCE.VMPrefix) {
+			return fmt.Errorf("BURST_GCE_VM_PREFIX %q must be lowercase letters, digits and dashes", b.GCE.VMPrefix)
+		}
+	case BurstProviderAWS:
+		return b.AWS.validate()
+	}
+	return nil
+}
+
+func (b BurstConfig) poolNamesOn(provider string) []string {
+	var out []string
+	for _, p := range b.Pools {
+		if b.ProviderOf(p) == provider {
+			out = append(out, p.Name)
+		}
+	}
+	return out
 }
 
 // aptPackageRE is a Debian package name (policy 5.6.1), no version or arch suffix.
