@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"google.golang.org/api/idtoken"
@@ -29,6 +30,22 @@ func NewVerifier(audience, project, zone string) *Verifier {
 }
 
 var errIdentity = errors.New("identity token rejected")
+
+// Recognizes implements burst.TokenRecognizer: a GCE identity token is a JWT,
+// three base64url segments joined by dots. It only routes the token; Verify
+// checks it.
+func (v *Verifier) Recognizes(token string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || strings.Trim(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=") != "" {
+			return false
+		}
+	}
+	return true
+}
 
 // Verify checks signature, audience, expiry, issuer and the compute claims.
 // Errors name the failed check only, never the token.

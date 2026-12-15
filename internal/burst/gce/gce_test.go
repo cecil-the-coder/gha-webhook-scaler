@@ -333,3 +333,21 @@ func TestVerifier(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifierRecognizes(t *testing.T) {
+	v := &Verifier{}
+	if !v.Recognizes("eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln-bmF0_dXJl") {
+		t.Error("a JWT must be recognised")
+	}
+	for _, tok := range []string{
+		"eyJtZXRob2QiOiJQT1NUIn0=", // base64 JSON (an AWS token)
+		"a.b",
+		"a..c",
+		"a.b.c.d",
+		"a+b.c.d", // not base64url
+	} {
+		if v.Recognizes(tok) {
+			t.Errorf("Recognizes(%q) = true", tok)
+		}
+	}
+}

@@ -97,6 +97,20 @@ func newVerifier(cfg config.BurstConfig, e ec2API, do func(*http.Request) (*http
 
 var errIdentity = errors.New("identity token rejected")
 
+// Recognizes implements burst.TokenRecognizer: an AWS identity token is
+// standard base64 of a JSON object. It only routes the token; Verify checks it.
+func (v *Verifier) Recognizes(token string) bool {
+	if len(token) > maxTokenLen {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(token)
+	if err != nil {
+		return false
+	}
+	raw = bytes.TrimSpace(raw)
+	return len(raw) > 1 && raw[0] == '{' && json.Valid(raw)
+}
+
 func reject(check string) error { return fmt.Errorf("%w: %s", errIdentity, check) }
 
 var (

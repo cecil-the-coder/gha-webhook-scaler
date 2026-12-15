@@ -377,3 +377,22 @@ func TestBootstrapSigner(t *testing.T) {
 		t.Errorf("id=%+v calls=%d", id, sts.calls)
 	}
 }
+
+// A GCE identity token (a JWT) must never be routed to the AWS verifier, and
+// a real AWS token must be.
+func TestRecognizes(t *testing.T) {
+	v := &Verifier{}
+	if !v.Recognizes(makeToken(t, defaultOpts())) {
+		t.Error("a signed GetCallerIdentity token must be recognised")
+	}
+	for _, tok := range []string{
+		"eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2lnbmF0dXJl", // JWT
+		"bm90IGpzb24=", // base64, not JSON
+		"WzEsMl0=",     // base64 JSON array
+		"",
+	} {
+		if v.Recognizes(tok) {
+			t.Errorf("Recognizes(%q) = true", tok)
+		}
+	}
+}
