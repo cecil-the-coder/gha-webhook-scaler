@@ -78,10 +78,8 @@ func (e *insertError) Error() string { return "insert refused: " + e.err.Error()
 func (e *insertError) Unwrap() error { return e.err }
 func (e *insertError) CapacityCode() string {
 	msg := e.err.Error()
-	for _, c := range capacityCodes {
-		if strings.Contains(msg, c) {
-			return c
-		}
+	if c := capacityCodeIn(msg); c != "" {
+		return c
 	}
 	if strings.Contains(msg, "quotaExceeded") {
 		return "QUOTA_EXCEEDED"
@@ -139,17 +137,69 @@ func (p *Provider) Create(ctx context.Context, pool config.BurstPool, name strin
 	wctx, cancel := context.WithTimeout(ctx, p.opWait)
 	defer cancel()
 	if err := op.Wait(wctx); err != nil {
-		return fmt.Errorf("%w: operation %s: %v", burst.ErrOutcomeUnknown, op.Proto().GetName(), err)
+		return waitError(op.Proto(), err)
 	}
-	if errs := op.Proto().GetError().GetErrors(); len(errs) > 0 {
-		oe := &OpError{Op: op.Proto().GetName()}
-		for _, e := range errs {
-			oe.Codes = append(oe.Codes, e.GetCode())
-			oe.Msgs = append(oe.Msgs, e.GetMessage())
-		}
+	if oe := opFailure(op.Proto()); oe != nil {
 		return oe
 	}
 	return nil
+}
+
+// waitError classifies an error from op.Wait.
+//
+// The SDK's Wait polls the operation; each poll first stores the fetched
+// operation (so Proto() shows it) and then, when that operation finished with
+// an HTTP error status, returns an *apierror.APIError whose message quotes the
+// operation's error list. A finished insert that failed on quota or zone
+// capacity therefore arrives here, not as a nil Wait with Proto().Error set.
+// Such a failure is final: the VM does not exist, and a capacity code must
+// reach the controller so it backs off.
+//
+// Only a Wait that stopped before the operation was DONE (our deadline, a
+// cancelled context, a failed poll request) leaves the outcome unknown. A
+// failed poll can carry its own "quota" wording (API rate quota on
+// operations.get), so the error text is only read once the stored operation
+// is DONE.
+func waitError(pb *computepb.Operation, err error) error {
+	if oe := opFailure(pb); oe != nil {
+		return oe
+	}
+	if pb.GetStatus() == computepb.Operation_DONE {
+		if code := capacityCodeIn(err.Error()); code != "" {
+			return &OpError{Op: pb.GetName(), Codes: []string{code}, Msgs: []string{err.Error()}}
+		}
+		if c := pb.GetHttpErrorStatusCode(); pb.HttpErrorStatusCode != nil && (c < 200 || c > 299) {
+			return &OpError{Op: pb.GetName(), Codes: []string{fmt.Sprintf("HTTP_%d", c)}, Msgs: []string{err.Error()}}
+		}
+	}
+	return fmt.Errorf("%w: operation %s: %v", burst.ErrOutcomeUnknown, pb.GetName(), err)
+}
+
+// opFailure returns the operation's own error list as an *OpError, or nil.
+func opFailure(pb *computepb.Operation) *OpError {
+	errs := pb.GetError().GetErrors()
+	if len(errs) == 0 {
+		return nil
+	}
+	oe := &OpError{Op: pb.GetName()}
+	for _, e := range errs {
+		oe.Codes = append(oe.Codes, e.GetCode())
+		oe.Msgs = append(oe.Msgs, e.GetMessage())
+	}
+	return oe
+}
+
+// capacityCodeIn returns the capacity code named in msg, or "". Longer codes
+// are checked first, so ..._WITH_DETAILS is not reported as its prefix.
+func capacityCodeIn(msg string) string {
+	codes := slices.Clone(capacityCodes)
+	slices.SortStableFunc(codes, func(a, b string) int { return len(b) - len(a) })
+	for _, c := range codes {
+		if strings.Contains(msg, c) {
+			return c
+		}
+	}
+	return ""
 }
 
 func (p *Provider) instance(pool config.BurstPool, name string) *computepb.Instance {

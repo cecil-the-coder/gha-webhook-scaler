@@ -3,11 +3,13 @@ package gce
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/compute/apiv1/computepb"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/idtoken"
 	"google.golang.org/protobuf/proto"
 
@@ -185,6 +187,84 @@ func TestCreate_Outcomes(t *testing.T) {
 	}
 }
 
+// sdkWaitErr builds the error the Compute SDK's Operation.Wait returns when a
+// poll fetches a finished operation with an HTTP error status: Poll stores the
+// operation, then returns a googleapi.Error (wrapped by apierror) whose message
+// is "<httpErrorMessage>: <operation error list>".
+func sdkWaitErr(pb *computepb.Operation) error {
+	return &googleapi.Error{
+		Code:    int(pb.GetHttpErrorStatusCode()),
+		Message: fmt.Sprintf("%s: %v", pb.GetHttpErrorMessage(), pb.GetError()),
+	}
+}
+
+func TestCreate_WaitErrorClassification(t *testing.T) {
+	done := computepb.Operation_DONE.Enum()
+	running := computepb.Operation_RUNNING.Enum()
+	finished := func(httpCode int32, httpMsg string, codes ...string) *computepb.Operation {
+		pb := &computepb.Operation{Name: proto.String("op-7"), Status: done,
+			HttpErrorStatusCode: proto.Int32(httpCode), HttpErrorMessage: proto.String(httpMsg)}
+		if len(codes) > 0 {
+			var es []*computepb.Errors
+			for _, c := range codes {
+				es = append(es, &computepb.Errors{Code: proto.String(c), Message: proto.String("m")})
+			}
+			pb.Error = &computepb.Error{Errors: es}
+		}
+		return pb
+	}
+	quotaOp := finished(403, "FORBIDDEN", "QUOTA_EXCEEDED")
+	zoneOp := finished(503, "SERVICE UNAVAILABLE", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS")
+	// The same failure when the stored operation lost its error list: only the
+	// Wait error's text carries the code.
+	textOnly := finished(403, "FORBIDDEN")
+	textOnlyErr := errors.New(`googleapi: Error 403: FORBIDDEN: errors:{code:"QUOTA_EXCEEDED" message:"Quota 'CPUS' exceeded."}`)
+	badImage := finished(400, "BAD REQUEST", "RESOURCE_NOT_FOUND")
+	stale := &computepb.Operation{Name: proto.String("op-8"), Status: running}
+
+	cases := []struct {
+		name     string
+		op       fakeOp
+		unknown  bool
+		capacity string
+	}{
+		{"sdk: finished with quota", fakeOp{waitErr: sdkWaitErr(quotaOp), pb: quotaOp}, false, "QUOTA_EXCEEDED"},
+		{"sdk: finished zone exhausted", fakeOp{waitErr: sdkWaitErr(zoneOp), pb: zoneOp}, false, "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+		{"code only in wait error", fakeOp{waitErr: textOnlyErr, pb: textOnly}, false, "QUOTA_EXCEEDED"},
+		{"long code only in wait error", fakeOp{waitErr: errors.New(`googleapi: Error 503: errors:{code:"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}`), pb: finished(503, "x")},
+			false, "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+		{"finished, other failure", fakeOp{waitErr: sdkWaitErr(badImage), pb: badImage}, false, ""},
+		{"finished, http error, no list", fakeOp{waitErr: errors.New("googleapi: Error 500"), pb: finished(500, "x")}, false, ""},
+		{"our deadline", fakeOp{waitErr: context.DeadlineExceeded, pb: stale}, true, ""},
+		{"poll transport error", fakeOp{waitErr: errors.New("connection reset by peer"), pb: stale}, true, ""},
+		// A failed operations.get that mentions quota (API rate quota) says
+		// nothing about the insert: the stored operation is not DONE.
+		{"poll refused on api quota", fakeOp{waitErr: errors.New("googleapi: Error 403: QUOTA_EXCEEDED for operations.get"), pb: stale}, true, ""},
+	}
+	for _, c := range cases {
+		err := testProvider(&fakeAPI{op: c.op}).Create(context.Background(), pool, "n")
+		if err == nil {
+			t.Errorf("%s: want an error", c.name)
+			continue
+		}
+		if got := errors.Is(err, burst.ErrOutcomeUnknown); got != c.unknown {
+			t.Errorf("%s: unknown = %v (%v)", c.name, got, err)
+		}
+		var ce burst.CapacityError
+		code := ""
+		if errors.As(err, &ce) {
+			code = ce.CapacityCode()
+		}
+		if code != c.capacity {
+			t.Errorf("%s: capacity code = %q, want %q (%v)", c.name, code, c.capacity, err)
+		}
+		var oe *OpError
+		if !c.unknown && !errors.As(err, &oe) {
+			t.Errorf("%s: a finished failed operation must be an *OpError, got %T", c.name, err)
+		}
+	}
+}
+
 func TestListAndDelete(t *testing.T) {
 	api := &fakeAPI{items: []*computepb.Instance{
 		{Name: proto.String("a"), Status: proto.String("RUNNING"), CreationTimestamp: proto.String("2026-01-02T03:04:05.000-07:00")},
@@ -252,6 +332,24 @@ func TestVerifier(t *testing.T) {
 		}
 		if gotAud != "" && gotAud != v.Audience {
 			t.Errorf("%s: audience passed = %q", c.name, gotAud)
+		}
+	}
+}
+
+func TestVerifierRecognizes(t *testing.T) {
+	v := &Verifier{}
+	if !v.Recognizes("eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln-bmF0_dXJl") {
+		t.Error("a JWT must be recognised")
+	}
+	for _, tok := range []string{
+		"eyJtZXRob2QiOiJQT1NUIn0=", // base64 JSON (an AWS token)
+		"a.b",
+		"a..c",
+		"a.b.c.d",
+		"a+b.c.d", // not base64url
+	} {
+		if v.Recognizes(tok) {
+			t.Errorf("Recognizes(%q) = true", tok)
 		}
 	}
 }
