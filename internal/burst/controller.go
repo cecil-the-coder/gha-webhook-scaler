@@ -641,6 +641,12 @@ func (c *Controller) reconcilePool(ctx context.Context, in reconcileInput, p con
 		r.active = len(held)
 		for _, name := range held {
 			in.next[name] = c.seenBusy[name]
+			// A held VM that has not run a job yet still covers one of its
+			// target's jobs, as it would if listed; otherwise the job would
+			// fail over and get a second VM in another cloud.
+			if t, known := c.reg.TargetOf(p.Name, name); known && !c.seenBusy[name] {
+				r.pending[t]++
+			}
 		}
 		for _, u := range c.unconfirmed {
 			if u.pool == p.Name {

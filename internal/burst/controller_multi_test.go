@@ -506,3 +506,50 @@ func TestStatus_JSONHasProviderFields(t *testing.T) {
 		}
 	}
 }
+
+// A booting VM of a provider whose listing fails this tick still covers its
+// job: the job must not fail over and start a second VM in the other cloud.
+func TestMulti_ListFailureHeldVMsStillCoverJobs(t *testing.T) {
+	cfg := multiConfig(t)
+	cfg.Burst.MaxVMsTotal = 10 // roomy: only coverage, not the cap, may stop a duplicate
+	h := newMultiHarness(t, cfg)
+	h.c.NoteJob("acme/app")
+	h.gce.createErr = capErr{"QUOTA_EXCEEDED"}
+	h.job("acme/app", "self-hosted", "x64")
+	h.tick(t) // -> one AWS VM, booting, not yet listed by AWS
+	if len(h.gce.vms) != 0 || count(h.aws, "ax") != 1 {
+		t.Fatalf("setup: gce=%d ax=%d", len(h.gce.vms), count(h.aws, "ax"))
+	}
+	h.gce.createErr = nil
+	h.clk.advance(createBackoff + time.Second)
+
+	// Next tick AWS cannot be listed: the job is still covered by its VM.
+	h.aws.listErr = errors.New("aws api down")
+	h.tick(t)
+	if len(h.gce.vms) != 0 {
+		t.Fatalf("held AWS VM must cover the job, GCE started %d duplicate VM(s)", len(h.gce.vms))
+	}
+
+	// Also when the AWS VM was listed (and seen not busy) before the outage.
+	h.aws.listErr = nil
+	h.tick(t)
+	h.aws.listErr = errors.New("aws api down")
+	h.tick(t)
+	if len(h.gce.vms) != 0 {
+		t.Fatalf("listed-then-held AWS VM must cover the job, GCE started %d VM(s)", len(h.gce.vms))
+	}
+
+	// A held VM already seen busy covers nothing: a second job gets a VM.
+	h.aws.listErr = nil
+	var awsVM string
+	for n := range h.aws.vms {
+		awsVM = n
+	}
+	h.forge.runners[github.RunnerScope{Owner: "acme"}] = []github.Runner{{Name: awsVM, Busy: true}}
+	h.tick(t)
+	h.aws.listErr = errors.New("aws api down")
+	h.tick(t)
+	if len(h.gce.vms) != 1 {
+		t.Fatalf("a busy held VM must not cover the waiting job, gce=%d", len(h.gce.vms))
+	}
+}
