@@ -189,9 +189,12 @@ func opFailure(pb *computepb.Operation) *OpError {
 	return oe
 }
 
-// capacityCodeIn returns the first capacity code named in msg, or "".
+// capacityCodeIn returns the capacity code named in msg, or "". Longer codes
+// are checked first, so ..._WITH_DETAILS is not reported as its prefix.
 func capacityCodeIn(msg string) string {
-	for _, c := range capacityCodes {
+	codes := slices.Clone(capacityCodes)
+	slices.SortStableFunc(codes, func(a, b string) int { return len(b) - len(a) })
+	for _, c := range codes {
 		if strings.Contains(msg, c) {
 			return c
 		}

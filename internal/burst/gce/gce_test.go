@@ -231,6 +231,8 @@ func TestCreate_WaitErrorClassification(t *testing.T) {
 		{"sdk: finished with quota", fakeOp{waitErr: sdkWaitErr(quotaOp), pb: quotaOp}, false, "QUOTA_EXCEEDED"},
 		{"sdk: finished zone exhausted", fakeOp{waitErr: sdkWaitErr(zoneOp), pb: zoneOp}, false, "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
 		{"code only in wait error", fakeOp{waitErr: textOnlyErr, pb: textOnly}, false, "QUOTA_EXCEEDED"},
+		{"long code only in wait error", fakeOp{waitErr: errors.New(`googleapi: Error 503: errors:{code:"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}`), pb: finished(503, "x")},
+			false, "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
 		{"finished, other failure", fakeOp{waitErr: sdkWaitErr(badImage), pb: badImage}, false, ""},
 		{"finished, http error, no list", fakeOp{waitErr: errors.New("googleapi: Error 500"), pb: finished(500, "x")}, false, ""},
 		{"our deadline", fakeOp{waitErr: context.DeadlineExceeded, pb: stale}, true, ""},
